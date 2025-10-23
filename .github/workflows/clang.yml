@@ -15,64 +15,61 @@ jobs:
 
       - name: Run crawler
         run: |
+          # -e: Exit immediately if a command exits with a non-zero status
+          set -e
           python3 -m pip install -r requirements.txt
-          python3 crawler.py
-        id: run_crawler
-        continue-on-error: true
+          OUTPUT=($(python3 crawler.py 2>/dev/null))
 
-      - name: Check crawler output
-        if: steps.run_crawler.outcome == 'success'
-        run: |
-          if ls clang-* && [ -f build_id ]; then
-            echo "Clang prebuilt and build_id exist."
-            echo "BUILD_ID=$(cat build_id)" >> $GITHUB_ENV
-            mv clang-* ../
-            mv build_id ../
-          else
-            echo "Error: Missing clang prebuilt or build_id file."
-            exit 1
-          fi
+          # build_id and url are accessible in stdout
+          echo "BUILD_ID=${OUTPUT[0]}" >> $GITHUB_ENV
+          echo "URL=${OUTPUT[1]}" >> $GITHUB_ENV
+        id: run_crawler
 
       - name: Check for the update branch
-        continue-on-error: true
         run: |
-          set +e
-          git fetch origin update || echo "Failed to fetch origin/update"
-          git checkout -f update || git checkout -b update
+          # -e: Exit immediately if a command exits with a non-zero status
+          # -o pipefail: Ensures a command in a pipeline fails the whole pipe
+          set -eo pipefail
 
-          if [ ! -e build_id ]; then
-            echo "No build_id file. Creating a new one..."
+          # fetch the 'update' branch from origin
+          git fetch origin update
+
+          # try to checkout or create a new branch
+          git checkout update || git checkout -b update origin/update
+
+          if [ ! -f build_id ]; then
+            echo "No build_id file found. Cleaning working directory and creating it..."
+
             git rm -rf .
             git clean -fxd
+
             touch build_id
           fi
 
       - name: Compare build_id
         run: |
-          if [ ! -s ../build_id ]; then
-            exit 1
-          fi
-          echo "Old ID: $(cat build_id) vs New ID: $(cat ../build_id)"
-          if cmp --silent build_id ../build_id; then
+          echo "Old ID: $(cat build_id) vs New ID: ${{ env.BUILD_ID }}"
+          if [[ "$(cat build_id)" == "${{ env.BUILD_ID }}" ]]; then
             echo "Build ID matches. Skipping update."
-            echo "skip_update=true" >> $GITHUB_ENV
+            echo "SKIP_UPDATE=true" >> $GITHUB_ENV
           else
             echo "Build ID differs. Proceeding to update."
-            echo "skip_update=false" >> $GITHUB_ENV
+            echo "SKIP_UPDATE=false" >> $GITHUB_ENV
           fi
 
-      - name: Update build_id in the update branch
-        if: env.skip_update == 'false'
+      - name: Update build_id in the update branch and download Clang
+        if: env.SKIP_UPDATE == 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          cp ../build_id .
-          git add .
+          echo "${{ env.BUILD_ID }}" > build_id
+          wget "${{ env.URL }}" -P ../
+          git add build_id
           git commit -m "Update build_id to $BUILD_ID"
           git push origin update
 
       - name: Upload Clang to GitHub Release
-        if: env.skip_update == 'false'
+        if: env.SKIP_UPDATE == 'false'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.BUILD_ID }}
@@ -83,8 +80,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Send Telegram message
-        if: env.skip_update == 'false'
-        uses: appleboy/telegram-action@v0.1.1
+        if: env.SKIP_UPDATE == 'false'
+        uses: appleboy/telegram-action@v1.0.1
         with:
           to: ${{ secrets.TELEGRAM_TO }}
           token: ${{ secrets.TELEGRAM_TOKEN }}
@@ -95,10 +92,10 @@ jobs:
 
       - name: Inform about error in Telegram
         if: failure()
-        uses: appleboy/telegram-action@v0.1.1
+        uses: appleboy/telegram-action@v1.0.1
         with:
           to: ${{ secrets.TELEGRAM_TO }}
           token: ${{ secrets.TELEGRAM_TOKEN }}
           message: |
-            Workflow run **FAILED**: [URL](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            Workflow run **FAILED**: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
           format: "markdown"
